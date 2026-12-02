@@ -16,11 +16,12 @@ log_warn()  { echo -e "[WARN]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG
 log_error() { echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"; }
 
 check_environment() {
-    log_info "Executing pre-flight checks..."
     if [[ "$EUID" -ne 0 ]]; then
-        log_error "This script requires root privileges. Execute with: sudo bash $SCRIPT_NAME"
+        echo -e "[ERROR] This script requires root privileges. Execute with: sudo bash $SCRIPT_NAME" >&2
         exit 1
     fi
+
+    log_info "Executing pre-flight checks..."
 
     if [[ ! -f /etc/os-release ]]; then
         log_error "/etc/os-release not detected. Target platform is unsupported."
@@ -195,7 +196,7 @@ EOL
         systemctl disable ssh.socket
     fi
 
-    if systemctl list-unit-files | grep -q "^ssh\.service"; then
+    if systemctl cat ssh.service >/dev/null 2>&1; then
         systemctl enable ssh.service
         systemctl restart ssh.service
     else
@@ -289,8 +290,8 @@ EOF
 }
 
 main() {
-    log_info "Starting baseline setup execution..."
     check_environment
+    log_info "Starting baseline setup execution..."
     install_base_packages
     setup_users_and_groups
     configure_sftp_chroot
