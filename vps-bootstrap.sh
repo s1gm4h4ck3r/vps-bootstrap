@@ -1,39 +1,17 @@
 #!/usr/bin/env bash
-#
-# ==============================================================================
-# Script Name : vps-bootstrap.sh
-# Repository  : vps-bootstrap
-# Description : Automated baseline provisioning, security hardening, user access
-#               management, and system initialization for Debian (11/12) and
-#               Ubuntu (20.04/22.04/24.04 LTS) VPS compute instances.
-# Author      : DevOps Engineering Portfolio Project
-# License     : MIT
-# ==============================================================================
-
-# ------------------------------------------------------------------------------
-# Shell Safety Directives (Defensive Bash)
-# ------------------------------------------------------------------------------
-# -e : Exit immediately if any command returns a non-zero exit status.
-# -u : Treat unset variables as errors and exit immediately.
-# -o pipefail : Prevent errors in piped commands from being masked.
 set -euo pipefail
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Global Constants & Environment Configuration
-# ——————————————————————————————————————————————————————————————————————————————
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly LOG_FILE="/var/log/vps_bootstrap.log"
 readonly SSH_CONFIG="/etc/ssh/sshd_config"
+readonly SSH_DROPIN="/etc/ssh/sshd_config.d/99-bootstrap.conf"
 readonly SUDOERS_FILE="/etc/sudoers.d/90-nopasswd"
 readonly FAIL2BAN_CONFIG="/etc/fail2ban/jail.local"
-readonly SSH_PORT=30222
+readonly SYSCTL_FILE="/etc/sysctl.d/99-vps-bootstrap.conf"
+readonly SSH_PORT=8222
 
-# Suppress interactive dialog prompts during APT operations
 export DEBIAN_FRONTEND=noninteractive
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Logging Subsystem
-# ——————————————————————————————————————————————————————————————————————————————
 log_info() {
     echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
 }
@@ -46,26 +24,19 @@ log_error() {
     echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 1: Pre-flight Validations & Clock Synchronization
-# ——————————————————————————————————————————————————————————————————————————————
 check_environment() {
     log_info "Executing pre-flight checks..."
 
-    # Enforce execution by effective root (EUID 0)
     if [[ "$EUID" -ne 0 ]]; then
         log_error "This script requires root privileges. Execute with: sudo bash $SCRIPT_NAME"
         exit 1
     fi
 
-    # Confirm availability of standard os-release database
     if [[ ! -f /etc/os-release ]]; then
         log_error "/etc/os-release not detected. Target platform is unsupported."
         exit 1
     fi
 
-    # Source os-release variables and validate distribution
-    # shellcheck disable=SC1091
     source /etc/os-release
     case "$ID" in
         ubuntu|debian)
@@ -77,7 +48,6 @@ check_environment() {
             ;;
     esac
 
-    # Enforce UTC timezone standard and enable NTP synchronization
     log_info "Configuring system clock and UTC timezone..."
     if command -v timedatectl >/dev/null 2>&1; then
         timedatectl set-timezone UTC || log_warn "Unable to set UTC timezone via timedatectl."
@@ -85,20 +55,12 @@ check_environment() {
     fi
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 2: System Upgrades and Base Tooling
-# ——————————————————————————————————————————————————————————————————————————————
 install_base_packages() {
     log_info "Refreshing APT package repositories and applying security upgrades..."
     apt-get update -y
     apt-get upgrade -y
 
     log_info "Installing core system utilities and security dependencies..."
-    # Array breakdown:
-    # - sudo: Required on minimal Debian installations.
-    # - ufw, fail2ban: Host firewall and automated brute-force protection.
-    # - python3-systemd: Ingests journald logs into Fail2Ban without auth.log.
-    # - System triage tools: htop, curl, wget, rsync, net-tools, etc.
     local base_packages=(
         sudo
         ufw
@@ -120,8 +82,9 @@ install_base_packages() {
     )
 
     apt-get install -y "${base_packages[@]}"
+    apt-get autoremove -y
+    apt-get clean
 
-    # Validate that sudo binary exists and is executable
     if ! command -v sudo >/dev/null 2>&1; then
         log_error "Failed to locate 'sudo' binary after installation. Aborting."
         exit 1
@@ -130,9 +93,20 @@ install_base_packages() {
     log_info "Base packages installed and verified successfully."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 3: Identity & Access Management (Users & Groups)
-# ——————————————————————————————————————————————————————————————————————————————
+configure_sysctl() {
+    log_info "Applying kernel network optimizations (TCP BBR and socket buffers)..."
+    cat > "$SYSCTL_FILE" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.somaxconn = 4096
+EOF
+
+    sysctl --system >/dev/null 2>&1 || log_warn "Some sysctl parameters could not be applied."
+    log_info "Kernel network optimizations applied."
+}
+
 setup_users_and_groups() {
     log_info "Configuring RBAC groups..."
     local groups=("vpn-users" "ssh-users" "sftp-users")
@@ -147,7 +121,6 @@ setup_users_and_groups() {
 
     log_info "Provisioning system users..."
 
-    # 1. Shell users
     local shell_users=("ssh_user" "vpn_user")
     for user in "${shell_users[@]}"; do
         if id "$user" >/dev/null 2>&1; then
@@ -159,7 +132,6 @@ setup_users_and_groups() {
             passwd "$user"
         fi
 
-        # Propagate existing cloud root SSH keys if available
         if [[ -f /root/.ssh/authorized_keys ]]; then
             mkdir -p "/home/$user/.ssh"
             cp /root/.ssh/authorized_keys "/home/$user/.ssh/authorized_keys"
@@ -169,7 +141,6 @@ setup_users_and_groups() {
         fi
     done
 
-    # 2. SFTP-only isolated user bound to non-interactive shell
     if id "sftp_user" >/dev/null 2>&1; then
         log_info "User 'sftp_user' already exists. Skipping creation."
     else
@@ -179,50 +150,38 @@ setup_users_and_groups() {
         passwd sftp_user
     fi
 
-    # Set root user password
     echo "--- Set password for root user ---"
     passwd root
 
-    # Assign supplementary groups
     usermod -aG vpn-users,ssh-users,sudo ssh_user
     usermod -aG vpn-users,ssh-users,sudo vpn_user
     usermod -aG sftp-users sftp_user
     log_info "User groups and administrative assignments updated."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 4: SFTP Chroot Jail Directory Hierarchy
-# ——————————————————————————————————————————————————————————————————————————————
 configure_sftp_chroot() {
     log_info "Applying SFTP directory ownership and isolation permissions..."
 
-    # OpenSSH requirement: All directories in chroot path must be root-owned (mode 755)
     chown root:root /home/sftp_user
     chmod 755 /home/sftp_user
 
-    # Dedicated writable staging area for SFTP transfers
     mkdir -p /home/sftp_user/upload
     chown sftp_user:sftp-users /home/sftp_user/upload
     chmod 775 /home/sftp_user/upload
     log_info "SFTP Chroot directory layout verified (/home/sftp_user/upload)."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 5: Sudoers Configuration
-# ——————————————————————————————————————————————————————————————————————————————
 configure_sudoers() {
     log_info "Configuring passwordless sudo access for group '%sudo'..."
 
     mkdir -p /etc/sudoers.d
     cp /etc/sudoers "/etc/sudoers.bak.$(date +%F-%T)"
 
-    # Write drop-in rule for group %sudo
     cat > "$SUDOERS_FILE" <<'EOF'
 %sudo ALL=(ALL) NOPASSWD: ALL
 EOF
     chmod 440 "$SUDOERS_FILE"
 
-    # Validate syntax prior to commitment to avoid lockouts
     if ! visudo -c; then
         log_error "Syntax validation failed for $SUDOERS_FILE. Removing file to prevent lockout."
         rm -f "$SUDOERS_FILE"
@@ -231,15 +190,12 @@ EOF
     log_info "Sudoers syntax validated successfully."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 6: SSH Daemon Hardening & Ubuntu Socket Compatibility
-# ——————————————————————————————————————————————————————————————————————————————
 configure_ssh() {
     log_info "Configuring OpenSSH daemon settings..."
 
-    cp "$SSH_CONFIG" "${SSH_CONFIG}.bak.$(date +%F-%T)"
+    local backup_file="${SSH_CONFIG}.bak.$(date +%F-%T)"
+    cp "$SSH_CONFIG" "$backup_file"
 
-    # Helper function to set or replace sshd options
     set_sshd_param() {
         local param="$1"
         local value="$2"
@@ -254,7 +210,14 @@ configure_ssh() {
     set_sshd_param "PermitRootLogin" "yes"
     set_sshd_param "PasswordAuthentication" "yes"
 
-    # Append SFTP Chroot match block if absent
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        cat > "$SSH_DROPIN" <<EOF
+Port ${SSH_PORT}
+PermitRootLogin yes
+PasswordAuthentication yes
+EOF
+    fi
+
     if ! grep -q "Match Group sftp-users" "$SSH_CONFIG"; then
         cat <<'EOL' >> "$SSH_CONFIG"
 
@@ -267,21 +230,19 @@ Match Group sftp-users
 EOL
     fi
 
-    # Test configuration syntax before reloading
     if ! sshd -t; then
         log_error "SSHD configuration validation failed. Reverting from backup."
-        cp "${SSH_CONFIG}.bak.$(date +%F-%T)" "$SSH_CONFIG"
+        cp "$backup_file" "$SSH_CONFIG"
+        rm -f "$SSH_DROPIN"
         exit 1
     fi
 
-    # Handle Ubuntu 22.10+ / 24.04 systemd socket activation
     if systemctl is-active --quiet ssh.socket 2>/dev/null; then
         log_warn "Ubuntu systemd socket activation detected (ssh.socket). Migrating to standard service unit..."
         systemctl stop ssh.socket
         systemctl disable ssh.socket
     fi
 
-    # Restart the SSH service unit
     if systemctl list-unit-files | grep -q "^ssh\.service"; then
         systemctl enable ssh.service
         systemctl restart ssh.service
@@ -293,35 +254,26 @@ EOL
     log_info "SSH service successfully hardened and restarted on port $SSH_PORT."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 7: Firewall Management (UFW)
-# ——————————————————————————————————————————————————————————————————————————————
 configure_firewall() {
     log_info "Configuring Uncomplicated Firewall (UFW)..."
 
-    # Baseline zero-trust traffic policy
+    ufw --force reset
     ufw default deny incoming
     ufw default allow outgoing
 
-    # Essential baseline services
     ufw allow 80 comment 'HTTP'
     ufw allow 443 comment 'HTTPS'
     ufw allow 53 comment 'DNS'
     ufw allow "$SSH_PORT" comment 'Custom SSH'
 
-    # Open pool of 10 ports for custom user services (without protocol restrictions)
-    for port in {30001..30010}; do
+    for port in {8401..8410}; do
         ufw allow "$port" comment 'Custom service'
     done
 
-    # Commit firewall changes
     ufw --force enable
     log_info "UFW active and rules committed."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 8: Intrusion Prevention (Fail2Ban via systemd-journald)
-# ——————————————————————————————————————————————————————————————————————————————
 configure_fail2ban() {
     log_info "Configuring Fail2Ban intrusion prevention..."
 
@@ -342,16 +294,12 @@ EOF
     log_info "Fail2Ban service active and monitoring SSH on port ${SSH_PORT}."
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Step 9: Optional Container Runtime (Docker & Docker Compose)
-# ——————————————————————————————————————————————————————————————————————————————
 install_docker() {
     local install_docker_prompt=""
     read -r -p "Install Docker CE and Docker Compose Plugin? (y/n): " install_docker_prompt
     if [[ "$install_docker_prompt" =~ ^[Yy]$ ]]; then
         log_info "Preparing official Docker CE repository installation..."
 
-        # shellcheck disable=SC1091
         source /etc/os-release
         local os_id="${ID}"
         local distro_codename="${VERSION_CODENAME:-$(lsb_release -cs)}"
@@ -369,23 +317,33 @@ install_docker() {
         apt-get update -y
         apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
+        mkdir -p /etc/docker
+        cat > /etc/docker/daemon.json <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
+
         usermod -aG docker ssh_user || true
+        usermod -aG docker vpn_user || true
         systemctl enable docker
-        systemctl start docker
+        systemctl restart docker
         log_info "Docker CE & Compose Plugin installed and service enabled."
     else
         log_info "Skipping Docker installation."
     fi
 }
 
-# ——————————————————————————————————————————————————————————————————————————————
-# Main Entry Point
-# ——————————————————————————————————————————————————————————————————————————————
 main() {
     log_info "Starting baseline setup execution..."
 
     check_environment
     install_base_packages
+    configure_sysctl
     setup_users_and_groups
     configure_sftp_chroot
     configure_sudoers
