@@ -8,9 +8,20 @@ readonly SSH_DROPIN="/etc/ssh/sshd_config.d/99-bootstrap.conf"
 readonly SUDOERS_FILE="/etc/sudoers.d/90-nopasswd"
 readonly FAIL2BAN_CONFIG="/etc/fail2ban/jail.local"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-vps-bootstrap.conf"
-readonly SSH_PORT=8222
 
 export DEBIAN_FRONTEND=noninteractive
+
+ADMIN_USER="ssh_user"
+CREATE_VPN_USER="y"
+VPN_USER="vpn_user"
+CREATE_SFTP_USER="y"
+SFTP_USER="sftp_user"
+SSH_PORT="8222"
+ALLOW_ROOT_SSH="y"
+OPEN_WEB_PORTS="y"
+CUSTOM_PORTS="8401-8410"
+ENABLE_BBR="y"
+INSTALL_DOCKER="y"
 
 log_info() {
     echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
@@ -22,6 +33,96 @@ log_warn() {
 
 log_error() {
     echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"
+}
+
+ask_yn() {
+    local prompt="$1"
+    local default="$2"
+    local reply=""
+    read -r -p "${prompt} (y/n) [${default}]: " reply || true
+    reply="${reply:-$default}"
+    if [[ "$reply" =~ ^[Yy]$ ]]; then
+        echo "y"
+    else
+        echo "n"
+    fi
+}
+
+ask_username() {
+    local prompt="$1"
+    local default="$2"
+    local reply=""
+    while true; do
+        read -r -p "${prompt} [${default}]: " reply || true
+        reply="${reply:-$default}"
+        if [[ "$reply" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            echo "$reply"
+            return 0
+        fi
+        echo "Invalid username. Use lowercase letters, digits, '-' or '_'." >&2
+    done
+}
+
+collect_configuration() {
+    echo "============================================================"
+    echo "          VPS Bootstrap - Interactive Setup Wizard          "
+    echo "   Press Enter to accept the default value in [brackets]    "
+    echo "============================================================"
+    echo ""
+
+    ADMIN_USER="$(ask_username "Primary admin username" "$ADMIN_USER")"
+
+    CREATE_VPN_USER="$(ask_yn "Create secondary service/VPN user?" "$CREATE_VPN_USER")"
+    if [[ "$CREATE_VPN_USER" == "y" ]]; then
+        VPN_USER="$(ask_username "Secondary user username" "$VPN_USER")"
+    fi
+
+    CREATE_SFTP_USER="$(ask_yn "Create isolated SFTP chroot user?" "$CREATE_SFTP_USER")"
+    if [[ "$CREATE_SFTP_USER" == "y" ]]; then
+        SFTP_USER="$(ask_username "SFTP user username" "$SFTP_USER")"
+    fi
+
+    while true; do
+        local port_input=""
+        read -r -p "Custom SSH port [${SSH_PORT}]: " port_input || true
+        port_input="${port_input:-$SSH_PORT}"
+        if [[ "$port_input" =~ ^[0-9]+$ ]] && (( port_input >= 1 && port_input <= 65535 )); then
+            SSH_PORT="$port_input"
+            break
+        fi
+        echo "Invalid port. Enter a number between 1 and 65535." >&2
+    done
+
+    ALLOW_ROOT_SSH="$(ask_yn "Allow direct root SSH login?" "$ALLOW_ROOT_SSH")"
+    OPEN_WEB_PORTS="$(ask_yn "Open standard Web/DNS ports (80, 443, 53)?" "$OPEN_WEB_PORTS")"
+
+    local ports_input=""
+    read -r -p "Custom UFW ports/ranges (space-separated, or 'none') [${CUSTOM_PORTS}]: " ports_input || true
+    CUSTOM_PORTS="${ports_input:-$CUSTOM_PORTS}"
+
+    ENABLE_BBR="$(ask_yn "Enable TCP BBR & kernel network buffer tuning?" "$ENABLE_BBR")"
+    INSTALL_DOCKER="$(ask_yn "Install Docker CE & Docker Compose Plugin?" "$INSTALL_DOCKER")"
+
+    echo ""
+    echo "-------------------- Configuration Summary --------------------"
+    echo "Primary Admin User : ${ADMIN_USER}"
+    echo "Secondary User     : $( [[ "$CREATE_VPN_USER" == "y" ]] && echo "$VPN_USER" || echo "Disabled" )"
+    echo "SFTP Chroot User   : $( [[ "$CREATE_SFTP_USER" == "y" ]] && echo "$SFTP_USER" || echo "Disabled" )"
+    echo "SSH Port           : ${SSH_PORT}"
+    echo "Root SSH Login     : $( [[ "$ALLOW_ROOT_SSH" == "y" ]] && echo "Enabled" || echo "Disabled" )"
+    echo "Web/DNS Ports      : $( [[ "$OPEN_WEB_PORTS" == "y" ]] && echo "80, 443, 53" || echo "Disabled" )"
+    echo "Custom Ports       : ${CUSTOM_PORTS}"
+    echo "TCP BBR & Buffers  : $( [[ "$ENABLE_BBR" == "y" ]] && echo "Enabled" || echo "Disabled" )"
+    echo "Docker CE          : $( [[ "$INSTALL_DOCKER" == "y" ]] && echo "Enabled" || echo "Disabled" )"
+    echo "---------------------------------------------------------------"
+    echo ""
+
+    local confirm=""
+    confirm="$(ask_yn "Proceed with provisioning?" "y")"
+    if [[ "$confirm" != "y" ]]; then
+        echo "Aborted by user."
+        exit 0
+    fi
 }
 
 check_environment() {
@@ -94,6 +195,11 @@ install_base_packages() {
 }
 
 configure_sysctl() {
+    if [[ "$ENABLE_BBR" != "y" ]]; then
+        log_info "Skipping kernel network tuning."
+        return 0
+    fi
+
     log_info "Applying kernel network optimizations (TCP BBR and socket buffers)..."
     cat > "$SYSCTL_FILE" <<'EOF'
 net.core.default_qdisc = fq
@@ -107,9 +213,29 @@ EOF
     log_info "Kernel network optimizations applied."
 }
 
+provision_shell_user() {
+    local user="$1"
+    if id "$user" >/dev/null 2>&1; then
+        log_info "User '$user' already exists. Skipping creation."
+    else
+        adduser --gecos "" --disabled-password "$user"
+        log_info "Created standard user: '$user'"
+        echo "--- Set password for $user ---"
+        passwd "$user"
+    fi
+
+    if [[ -f /root/.ssh/authorized_keys ]]; then
+        mkdir -p "/home/$user/.ssh"
+        cp /root/.ssh/authorized_keys "/home/$user/.ssh/authorized_keys"
+        chown -R "$user:$user" "/home/$user/.ssh"
+        chmod 700 "/home/$user/.ssh"
+        chmod 600 "/home/$user/.ssh/authorized_keys"
+    fi
+}
+
 setup_users_and_groups() {
     log_info "Configuring RBAC groups..."
-    local groups=("vpn-users" "ssh-users" "sftp-users")
+    local groups=("ssh-users" "vpn-users" "sftp-users")
     for group in "${groups[@]}"; do
         if getent group "$group" >/dev/null 2>&1; then
             log_info "Group '$group' already exists. Skipping."
@@ -120,55 +246,45 @@ setup_users_and_groups() {
     done
 
     log_info "Provisioning system users..."
+    provision_shell_user "$ADMIN_USER"
+    usermod -aG ssh-users,vpn-users,sudo "$ADMIN_USER"
 
-    local shell_users=("ssh_user" "vpn_user")
-    for user in "${shell_users[@]}"; do
-        if id "$user" >/dev/null 2>&1; then
-            log_info "User '$user' already exists. Skipping creation."
+    if [[ "$CREATE_VPN_USER" == "y" ]]; then
+        provision_shell_user "$VPN_USER"
+        usermod -aG ssh-users,vpn-users,sudo "$VPN_USER"
+    fi
+
+    if [[ "$CREATE_SFTP_USER" == "y" ]]; then
+        if id "$SFTP_USER" >/dev/null 2>&1; then
+            log_info "User '$SFTP_USER' already exists. Skipping creation."
         else
-            adduser --gecos "" --disabled-password "$user"
-            log_info "Created standard user: '$user'"
-            echo "--- Set password for $user ---"
-            passwd "$user"
+            adduser --gecos "" --shell /usr/sbin/nologin --disabled-password "$SFTP_USER"
+            log_info "Created SFTP-only user '$SFTP_USER' with non-interactive shell."
+            echo "--- Set password for $SFTP_USER ---"
+            passwd "$SFTP_USER"
         fi
-
-        if [[ -f /root/.ssh/authorized_keys ]]; then
-            mkdir -p "/home/$user/.ssh"
-            cp /root/.ssh/authorized_keys "/home/$user/.ssh/authorized_keys"
-            chown -R "$user:$user" "/home/$user/.ssh"
-            chmod 700 "/home/$user/.ssh"
-            chmod 600 "/home/$user/.ssh/authorized_keys"
-        fi
-    done
-
-    if id "sftp_user" >/dev/null 2>&1; then
-        log_info "User 'sftp_user' already exists. Skipping creation."
-    else
-        adduser --gecos "" --shell /usr/sbin/nologin --disabled-password sftp_user
-        log_info "Created SFTP-only user 'sftp_user' with non-interactive shell."
-        echo "--- Set password for sftp_user ---"
-        passwd sftp_user
+        usermod -aG sftp-users "$SFTP_USER"
     fi
 
     echo "--- Set password for root user ---"
     passwd root
 
-    usermod -aG vpn-users,ssh-users,sudo ssh_user
-    usermod -aG vpn-users,ssh-users,sudo vpn_user
-    usermod -aG sftp-users sftp_user
     log_info "User groups and administrative assignments updated."
 }
 
 configure_sftp_chroot() {
+    if [[ "$CREATE_SFTP_USER" != "y" ]]; then
+        return 0
+    fi
+
     log_info "Applying SFTP directory ownership and isolation permissions..."
+    chown root:root "/home/$SFTP_USER"
+    chmod 755 "/home/$SFTP_USER"
 
-    chown root:root /home/sftp_user
-    chmod 755 /home/sftp_user
-
-    mkdir -p /home/sftp_user/upload
-    chown sftp_user:sftp-users /home/sftp_user/upload
-    chmod 775 /home/sftp_user/upload
-    log_info "SFTP Chroot directory layout verified (/home/sftp_user/upload)."
+    mkdir -p "/home/$SFTP_USER/upload"
+    chown "$SFTP_USER:sftp-users" "/home/$SFTP_USER/upload"
+    chmod 775 "/home/$SFTP_USER/upload"
+    log_info "SFTP Chroot directory layout verified (/home/$SFTP_USER/upload)."
 }
 
 configure_sudoers() {
@@ -196,6 +312,11 @@ configure_ssh() {
     local backup_file="${SSH_CONFIG}.bak.$(date +%F-%T)"
     cp "$SSH_CONFIG" "$backup_file"
 
+    local permit_root="no"
+    if [[ "$ALLOW_ROOT_SSH" == "y" ]]; then
+        permit_root="yes"
+    fi
+
     set_sshd_param() {
         local param="$1"
         local value="$2"
@@ -207,18 +328,18 @@ configure_ssh() {
     }
 
     set_sshd_param "Port" "$SSH_PORT"
-    set_sshd_param "PermitRootLogin" "yes"
+    set_sshd_param "PermitRootLogin" "$permit_root"
     set_sshd_param "PasswordAuthentication" "yes"
 
     if [[ -d /etc/ssh/sshd_config.d ]]; then
         cat > "$SSH_DROPIN" <<EOF
 Port ${SSH_PORT}
-PermitRootLogin yes
+PermitRootLogin ${permit_root}
 PasswordAuthentication yes
 EOF
     fi
 
-    if ! grep -q "Match Group sftp-users" "$SSH_CONFIG"; then
+    if [[ "$CREATE_SFTP_USER" == "y" ]] && ! grep -q "Match Group sftp-users" "$SSH_CONFIG"; then
         cat <<'EOL' >> "$SSH_CONFIG"
 
 Match Group sftp-users
@@ -261,14 +382,27 @@ configure_firewall() {
     ufw default deny incoming
     ufw default allow outgoing
 
-    ufw allow 80 comment 'HTTP'
-    ufw allow 443 comment 'HTTPS'
-    ufw allow 53 comment 'DNS'
     ufw allow "$SSH_PORT" comment 'Custom SSH'
 
-    for port in {8401..8410}; do
-        ufw allow "$port" comment 'Custom service'
-    done
+    if [[ "$OPEN_WEB_PORTS" == "y" ]]; then
+        ufw allow 80 comment 'HTTP'
+        ufw allow 443 comment 'HTTPS'
+        ufw allow 53 comment 'DNS'
+    fi
+
+    if [[ "$CUSTOM_PORTS" != "none" && -n "$CUSTOM_PORTS" ]]; then
+        for entry in $CUSTOM_PORTS; do
+            if [[ "$entry" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                local start_port="${BASH_REMATCH[1]}"
+                local end_port="${BASH_REMATCH[2]}"
+                for ((p=start_port; p<=end_port; p++)); do
+                    ufw allow "$p" comment 'Custom service'
+                done
+            else
+                ufw allow "$entry" comment 'Custom service'
+            fi
+        done
+    fi
 
     ufw --force enable
     log_info "UFW active and rules committed."
@@ -295,30 +429,32 @@ EOF
 }
 
 install_docker() {
-    local install_docker_prompt=""
-    read -r -p "Install Docker CE and Docker Compose Plugin? (y/n): " install_docker_prompt
-    if [[ "$install_docker_prompt" =~ ^[Yy]$ ]]; then
-        log_info "Preparing official Docker CE repository installation..."
+    if [[ "$INSTALL_DOCKER" != "y" ]]; then
+        log_info "Skipping Docker installation."
+        return 0
+    fi
 
-        source /etc/os-release
-        local os_id="${ID}"
-        local distro_codename="${VERSION_CODENAME:-$(lsb_release -cs)}"
+    log_info "Preparing official Docker CE repository installation..."
 
-        install -m 0755 -d /etc/apt/keyrings
-        curl -fsSL "https://download.docker.com/linux/${os_id}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
-        chmod a+r /etc/apt/keyrings/docker.gpg
+    source /etc/os-release
+    local os_id="${ID}"
+    local distro_codename="${VERSION_CODENAME:-$(lsb_release -cs)}"
 
-        echo \
-          "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-          https://download.docker.com/linux/${os_id} \
-          ${distro_codename} stable" | \
-          tee /etc/apt/sources.list.d/docker.list > /dev/null
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "https://download.docker.com/linux/${os_id}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+    chmod a+r /etc/apt/keyrings/docker.gpg
 
-        apt-get update -y
-        apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    echo \
+      "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+      https://download.docker.com/linux/${os_id} \
+      ${distro_codename} stable" | \
+      tee /etc/apt/sources.list.d/docker.list > /dev/null
 
-        mkdir -p /etc/docker
-        cat > /etc/docker/daemon.json <<'EOF'
+    apt-get update -y
+    apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+    mkdir -p /etc/docker
+    cat > /etc/docker/daemon.json <<'EOF'
 {
   "log-driver": "json-file",
   "log-opts": {
@@ -328,20 +464,36 @@ install_docker() {
 }
 EOF
 
-        usermod -aG docker ssh_user || true
-        usermod -aG docker vpn_user || true
-        systemctl enable docker
-        systemctl restart docker
-        log_info "Docker CE & Compose Plugin installed and service enabled."
-    else
-        log_info "Skipping Docker installation."
+    usermod -aG docker "$ADMIN_USER" || true
+    if [[ "$CREATE_VPN_USER" == "y" ]]; then
+        usermod -aG docker "$VPN_USER" || true
     fi
+
+    systemctl enable docker
+    systemctl restart docker
+    log_info "Docker CE & Compose Plugin installed and service enabled."
+}
+
+print_summary() {
+    local server_ip=""
+    server_ip="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+
+    echo ""
+    echo "============================================================"
+    echo "               VPS Bootstrap Complete                       "
+    echo "============================================================"
+    echo "Connect via SSH : ssh -p ${SSH_PORT} ${ADMIN_USER}@${server_ip}"
+    if [[ "$CREATE_SFTP_USER" == "y" ]]; then
+        echo "Connect via SFTP: sftp -P ${SSH_PORT} ${SFTP_USER}@${server_ip}"
+    fi
+    echo "Audit Log       : ${LOG_FILE}"
+    echo "============================================================"
 }
 
 main() {
-    log_info "Starting baseline setup execution..."
-
     check_environment
+    collect_configuration
+    log_info "Starting baseline setup execution..."
     install_base_packages
     configure_sysctl
     setup_users_and_groups
@@ -351,8 +503,8 @@ main() {
     configure_firewall
     configure_fail2ban
     install_docker
-
     log_info "VPS baseline setup execution complete. Review log at: $LOG_FILE"
+    print_summary
 }
 
 main "$@"
