@@ -378,6 +378,10 @@ EOL
 configure_firewall() {
     log_info "Configuring Uncomplicated Firewall (UFW)..."
 
+    if [[ -f /etc/default/ufw ]]; then
+        sed -i 's/DEFAULT_FORWARD_POLICY="DROP"/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+    fi
+
     ufw --force reset
     ufw default deny incoming
     ufw default allow outgoing
