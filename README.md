@@ -6,14 +6,14 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Debian%2011%2F12%20%7C%20Ubuntu%2020.04--24.04%20LTS-E95420?style=for-the-badge&logo=linux&logoColor=white)](#-supported-platforms)
 [![Security Hardening](https://img.shields.io/badge/Security-UFW%20%2B%20Fail2Ban%20%2B%20Chroot-00b894?style=for-the-badge&logo=shield&logoColor=white)](#-security-architecture--hardening-steps)
-[![IaC Paradigm](https://img.shields.io/badge/IaC-Zero--Dependency%20Bash-0984e3?style=for-the-badge&logo=gnu-bash&logoColor=white)](#-project-origin--evolution)
+[![IaC Paradigm](https://img.shields.io/badge/IaC-Zero--Dependency%20Bash-0984e3?style=for-the-badge&logo=gnu-bash&logoColor=white)](#-two-provisioning-modes)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f1c40f?style=for-the-badge)](LICENSE)
 
 <p align="center">
   <a href="#-quick-start">Quick Start</a> •
+  <a href="#-two-provisioning-modes">Provisioning Modes</a> •
   <a href="#-user-roles--privilege-model">User Roles</a> •
   <a href="#-recommended-client-tooling">Client Tooling</a> •
-  <a href="#-project-origin--evolution">Project Evolution</a> •
   <a href="#-firewall--network-matrix">Firewall Matrix</a> •
   <a href="#-post-provisioning-audit">Verification</a>
 </p>
@@ -28,16 +28,41 @@ It enforces a defensive security perimeter, eliminates manual configuration drif
 
 ---
 
+## 🔄 Two Provisioning Modes
+
+This repository provides two distinct scripts tailored to different workflows, both hardened with strict Bash error handling (`set -euo pipefail`), Ubuntu `ssh.socket` mitigation, `cloud-init` SSH drop-in overrides, Docker log rotation, and idempotent UFW resets:
+
+- **`vps-bootstrap.sh` (Universal Interactive Wizard — Recommended):**  
+  Designed for any user or infrastructure setup. Launches an interactive setup wizard with smart defaults (`Enter` to accept) allowing full customization of usernames, optional roles (secondary user, SFTP chroot), SSH port, root SSH login policy, UFW port ranges, TCP BBR tuning, and Docker CE installation. Prints a configuration summary before execution and outputs ready-to-use connection commands with the server's public IP upon completion.
+- **`vps-setup.sh` (Opinionated Zero-Config Preset):**  
+  A fast, pre-configured personal baseline with fixed defaults (`ssh_user`, `vpn_user`, `sftp_user`, SSH on `8222`, service pool `8401–8410`) for rapid VPN node deployment without interactive configuration prompts.
+
+### Side-by-Side Comparison
+
+| Feature | `vps-setup.sh` (Personal Preset) | `vps-bootstrap.sh` (Interactive Wizard) |
+| :--- | :---: | :---: |
+| **Setup Flow** | Zero-config (fixed defaults) | Interactive wizard + pre-flight summary |
+| **Custom Usernames & Optional Roles** | ❌ Fixed (`ssh_user`, `vpn_user`, `sftp_user`) | ✅ Fully customizable / toggleable |
+| **Custom SSH Port & Root Login Toggle** | ❌ Fixed (`8222`, root enabled) | ✅ User-defined port & root policy |
+| **Custom UFW Ports / Ranges Input** | ❌ Fixed (`8401–8410`) | ✅ Custom ports, protocols & ranges |
+| **UTC Timezone & NTP Sync** | ❌ | ✅ |
+| **Kernel Network Tuning (TCP BBR + Buffers)** | ❌ | ✅ Optional toggle |
+| **Root SSH Key Propagation** | ❌ | ✅ Automatic |
+| **Post-Install Connection Summary (IP)** | ❌ | ✅ |
+| **Hardening Core (UFW, Fail2Ban, SFTP, Docker)** | ✅ | ✅ |
+
+---
+
 ## 👥 User Roles & Privilege Model
 
-Rather than sharing a flat `root` account, the bootstrap engine establishes discrete identities based on the **Principle of Least Privilege (PoLP)**:
+Rather than sharing a flat `root` account, the suite establishes discrete identities based on the **Principle of Least Privilege (PoLP)** *(usernames and optional roles can be customized in `vps-bootstrap.sh`)*:
 
-| Account | Shell / Access Level | Group Mapping | Purpose & Design Scope |
+| Default Account | Shell / Access Level | Group Mapping | Purpose & Design Scope |
 | :--- | :--- | :--- | :--- |
 | **`ssh_user`** | `/bin/bash` (Interactive) | `ssh-users`, `vpn-users`, `sudo`, `docker`* | **Primary Host Administrator.** Designated account for daily operations, service deployment, container management, and administrative elevation via passwordless `sudo`. |
-| **`vpn_user`** | `/bin/bash` (Interactive) | `vpn-users`, `ssh-users`, `sudo`, `docker`* | **Service & Automation Operator.** A secondary decoupled shell identity used for dedicated VPN network management, tunneling daemons, or backup maintenance tasks. |
-| **`sftp_user`** | `/usr/sbin/nologin` (Jailed) | `sftp-users` | **Restricted File Transfer Account.** Strictly bound to an OpenSSH chroot jail. Blocked from TTY shell allocations, interactive logins, port forwarding, and directory traversal beyond `/upload`. |
-| **`root`** | `/bin/bash` (System) | `root` | **Host Superuser.** Password is synchronized/rotated during bootstrap; direct remote administrative work should be transitioned to `ssh_user`. |
+| **`vpn_user`** | `/bin/bash` (Interactive) | `vpn-users`, `ssh-users`, `sudo`, `docker`* | **Service & Automation Operator.** Optional secondary decoupled shell identity used for dedicated VPN network management, tunneling daemons, or backup maintenance tasks. |
+| **`sftp_user`** | `/usr/sbin/nologin` (Jailed) | `sftp-users` | **Restricted File Transfer Account.** Optional account strictly bound to an OpenSSH chroot jail. Blocked from TTY shell allocations, interactive logins, port forwarding, and directory traversal beyond `/upload`. |
+| **`root`** | `/bin/bash` (System) | `root` | **Host Superuser.** Password is rotated during bootstrap; direct remote SSH login can be disabled directly in the `vps-bootstrap.sh` wizard. |
 
 *\*The `docker` group is assigned automatically if you opt into Docker CE installation.*
 
@@ -48,33 +73,9 @@ Rather than sharing a flat `root` account, the bootstrap engine establishes disc
 To ensure a seamless, secure administrative workflow after running the setup, the following client toolset is recommended:
 
 - **Credential Management:**  
-  - Use **[KeePassXC](https://keepassxc.org/)** (local encrypted vault) or **[Bitwarden](https://bitwarden.com/)** (cloud-synchronized vault) to generate and store 20+ character passwords for `ssh_user`, `vpn_user`, `sftp_user`, and `root`. Avoid saving plain-text credentials in terminal notes or unencrypted files.
+  - Use **[KeePassXC](https://keepassxc.org/)** (local encrypted vault) or **[Bitwarden](https://bitwarden.com/)** (cloud-synchronized vault) to generate and store 20+ character passwords for your accounts. Avoid saving plain-text credentials in terminal notes or unencrypted files.
 - **Terminal & Session Management:**  
-  - On Windows/macOS, use **[MobaXterm](https://mobaxterm.mobatek.net/)**. It provides an integrated terminal client, an automatic graphical SFTP browser panel, multi-session tabs, and effortless handling of non-standard SSH ports (`8222`).
-
----
-
-## 🔄 Project Origin & Evolution
-
-This repository contains two iterations of the VPS provisioning workflow, both hardened with strict Bash error handling (`set -euo pipefail`), Ubuntu `ssh.socket` mitigation, `cloud-init` SSH drop-in overrides, and idempotent UFW resets:
-
-- **`vps-setup.sh` (Lightweight Baseline):**  
-  Streamlined operational script for rapid VPS initialization prior to deploying VPN servers and client tools. Focuses on core security hardening, RBAC, SFTP chroot, UFW, Fail2Ban, and optional Docker CE.
-- **`vps-bootstrap.sh` (Production Release):**  
-  Full-featured provisioning baseline. Extends `vps-setup.sh` with automatic UTC/NTP clock synchronization, kernel-level network tuning (**TCP BBR + `fq` + 16 MB socket buffers**), and automatic SSH key propagation from `/root/.ssh/authorized_keys` to newly created shell accounts.
-
-### Side-by-Side Comparison
-
-| Architectural Feature | `vps-setup.sh` (Lightweight) | `vps-bootstrap.sh` (Production) |
-| :--- | :---: | :---: |
-| **Strict Bash (`set -euo pipefail`)** | ✅ | ✅ |
-| **Ubuntu `ssh.socket` & `cloud-init` Fix** | ✅ | ✅ |
-| **Fail2Ban (`backend = systemd`)** | ✅ | ✅ |
-| **Atomic Sudoers (`visudo -c`)** | ✅ | ✅ |
-| **Docker CE + Log Rotation (`10m / 3`)** | ✅ | ✅ |
-| **UTC Timezone & NTP Sync** | ❌ | ✅ |
-| **Kernel Network Tuning (BBR + Buffers)** | ❌ | ✅ |
-| **Root SSH Key Propagation** | ❌ | ✅ |
+  - On Windows/macOS, use **[MobaXterm](https://mobaxterm.mobatek.net/)**. It provides an integrated terminal client, an automatic graphical SFTP browser panel, multi-session tabs, and effortless handling of custom SSH ports (default `8222`).
 
 ---
 
@@ -110,14 +111,14 @@ This repository contains two iterations of the VPS provisioning workflow, both h
 ## 🛡 Security Architecture & Hardening Steps
 
 ```text
-1. Pre-flight Checks    ▶  Validates EUID 0 (root), parses /etc/os-release, syncs UTC clock via NTP.
+1. Pre-flight & Wizard  ▶  Validates EUID 0 (root), parses /etc/os-release, syncs UTC/NTP, collects config.
 2. System Tooling       ▶  Installs core triage tools, ensures sudo fallback, cleans APT cache.
 3. Network Tuning       ▶  Enables TCP BBR, fq qdisc, and 16 MB socket buffers via sysctl.d.
-4. Identity (RBAC)      ▶  Provisions decoupled security groups (ssh-users, vpn-users, sftp-users).
+4. Identity (RBAC)      ▶  Provisions decoupled security groups and copies root SSH keys to shell users.
 5. SFTP Isolation       ▶  Applies strict root:root 755 chroot permissions with dedicated /upload dir.
 6. Sudoers Protection   ▶  Creates /etc/sudoers.d/90-nopasswd and runs atomic visudo -c check.
-7. SSH Daemon           ▶  Moves SSH to port 8222, overrides cloud-init, resolves ssh.socket conflict.
-8. Network Perimeter    ▶  Resets & enforces UFW default-deny; exposes Web, DNS, SSH, and port pool.
+7. SSH Daemon           ▶  Applies custom SSH port, overrides cloud-init, resolves ssh.socket conflict.
+8. Network Perimeter    ▶  Resets & enforces UFW default-deny; exposes Web, DNS, SSH, and custom pool.
 9. Intrusion Prevention ▶  Deploys Fail2Ban with native systemd-journald backend (1h ban / 5 retries).
 10. Container Engine    ▶  Optionally provisions Docker CE, Compose Plugin, and json-file log rotation.
 ```
@@ -126,21 +127,23 @@ This repository contains two iterations of the VPS provisioning workflow, both h
 
 ## 🌐 Firewall & Network Matrix
 
+Default port layout (all ports are customizable during the `vps-bootstrap.sh` wizard):
+
 ```text
 PORT          PROTOCOL     STATE        SERVICE / INTENT
 --------------------------------------------------------------------------------
 53            ANY          ALLOW        DNS Resolution Service
 80            ANY          ALLOW        HTTP Ingress (ACME Challenges / Web)
 443           ANY          ALLOW        HTTPS Ingress (TLS Termination)
-8222          ANY          ALLOW        Hardened OpenSSH Daemon
+8222          ANY          ALLOW        Hardened OpenSSH Daemon (Default)
 8401-8410     ANY          ALLOW        Open Custom Services Pool (Any Traffic)
 [ALL OTHER]   ANY          DENY         Default Incoming Drop Policy
 ```
 
 > [!NOTE]
-> All exposed ports are kept **below 10000** (`8222` for SSH, `8401–8410` for custom services) to stay out of high ephemeral ranges that are frequently flagged or throttled by ISP DPI heuristics.
+> All default ports are kept **below 10000** (`8222` for SSH, `8401–8410` for custom services) to stay out of high ephemeral ranges that are frequently flagged or throttled by ISP DPI heuristics.
 
-Ports **8401 through 8410** are pre-configured to accept both TCP and UDP traffic without protocol restrictions. You can bind containers and services directly to this range:
+Ports **8401 through 8410** accept both TCP and UDP traffic without protocol restrictions:
 
 - **Tunnels, Proxies & VPN Gateways:** AmneziaWG, WireGuard, OpenVPN, Shadowsocks, Xray / VLESS, sing-box.
 - **Web Management Panels:** Portainer, Nginx Proxy Manager, Traefik Dashboard, Cockpit.
@@ -169,19 +172,13 @@ sudo ufw status numbered
 sudo ufw delete <RULE_NUMBER>
 ```
 
-To change the default port pool **before** running the script, edit the loop inside `configure_firewall()` in `vps-bootstrap.sh` (or `vps-setup.sh`):
-
-```bash
-for port in {8401..8410}; do
-    ufw allow "$port" comment 'Custom service'
-done
-```
+When running **`vps-bootstrap.sh`**, you can also enter custom ports and ranges directly in the wizard prompt (e.g., `8401-8410 51820/udp 9000/tcp`).
 
 ---
 
 ## 🚀 Quick Start
 
-### Option A: Production Hardened Provisioning (Recommended)
+### Option A: Universal Interactive Wizard (Recommended)
 
 ```bash
 # 1. Download and mark executable
@@ -192,7 +189,7 @@ chmod +x vps-bootstrap.sh
 sudo ./vps-bootstrap.sh
 ```
 
-### Option B: Lightweight Baseline
+### Option B: Personal Zero-Config Preset
 
 ```bash
 curl -fsSL -o vps-setup.sh [https://raw.githubusercontent.com/](https://raw.githubusercontent.com/)<YOUR_USER>/vps-bootstrap/main/vps-setup.sh
@@ -201,7 +198,7 @@ sudo ./vps-setup.sh
 ```
 
 > [!TIP]
-> During script execution, you will be prompted to set passwords for `ssh_user`, `vpn_user`, `sftp_user`, and `root`. Generate strong unique passwords in **Bitwarden** or **KeePassXC** beforehand to easily paste them during setup.
+> During execution, you will be prompted to set passwords for the provisioned accounts and `root`. Generate strong unique passwords in **Bitwarden** or **KeePassXC** beforehand to easily paste them during setup.
 
 ---
 
@@ -211,8 +208,8 @@ sudo ./vps-setup.sh
 
 1. Click **Session** ➔ **SSH**.
 2. **Remote host:** `<HOST_IP>`
-3. **Specify username:** check the box and enter `ssh_user` (or `sftp_user` for file browsing).
-4. **Port:** change default `22` to **`8222`**.
+3. **Specify username:** check the box and enter your admin username (default `ssh_user`, or `sftp_user` for file browsing).
+4. **Port:** change default `22` to your configured SSH port (default **`8222`**).
 5. Click **OK** and authenticate using the credentials stored in your password manager.
 
 ### Manual Verification via Terminal
@@ -247,8 +244,8 @@ vps-bootstrap/
 ├── .gitignore
 ├── LICENSE               # MIT License
 ├── README.md             # Comprehensive architecture & operational documentation
-├── vps-setup.sh          # Lightweight script (rapid VPN host initialization)
-└── vps-bootstrap.sh      # Production script (hardening + BBR network tuning)
+├── vps-setup.sh          # Personal zero-config preset (rapid VPN host initialization)
+└── vps-bootstrap.sh      # Universal interactive wizard (customizable hardening + BBR)
 ```
 
 ---
