@@ -126,12 +126,12 @@ collect_configuration() {
 }
 
 check_environment() {
-    log_info "Executing pre-flight checks..."
-
     if [[ "$EUID" -ne 0 ]]; then
-        log_error "This script requires root privileges. Execute with: sudo bash $SCRIPT_NAME"
+        echo -e "[ERROR] This script requires root privileges. Execute with: sudo bash $SCRIPT_NAME" >&2
         exit 1
     fi
+
+    log_info "Executing pre-flight checks..."
 
     if [[ ! -f /etc/os-release ]]; then
         log_error "/etc/os-release not detected. Target platform is unsupported."
@@ -364,7 +364,7 @@ EOL
         systemctl disable ssh.socket
     fi
 
-    if systemctl list-unit-files | grep -q "^ssh\.service"; then
+    if systemctl cat ssh.service >/dev/null 2>&1; then
         systemctl enable ssh.service
         systemctl restart ssh.service
     else
@@ -476,7 +476,7 @@ EOF
 
 print_summary() {
     local server_ip=""
-    server_ip="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+    server_ip="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}' || echo "<HOST_IP>")"
 
     echo ""
     echo "============================================================"
