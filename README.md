@@ -143,14 +143,7 @@ PORT          PROTOCOL     STATE        SERVICE / INTENT
 > [!NOTE]
 > All default ports are kept **below 10000** (`8222` for SSH, `8401–8410` for custom services) to stay out of high ephemeral ranges that are frequently flagged or throttled by ISP DPI heuristics.
 
-Ports **8401 through 8410** accept both TCP and UDP traffic without protocol restrictions:
-
-- **Tunnels, Proxies & VPN Gateways:** AmneziaWG, WireGuard, OpenVPN, Shadowsocks, Xray / VLESS, sing-box.
-- **Web Management Panels:** Portainer, Nginx Proxy Manager, Traefik Dashboard, Cockpit.
-- **Monitoring & Observability:** Uptime Kuma, Netdata, Prometheus Node Exporter, Grafana.
-- **Storage & File Sharing:** Filebrowser, Nextcloud, Syncthing, MinIO.
-- **Network Diagnostics:** iPerf3 bandwidth testing, Speedtest Tracker.
-- **Database & Cache GUIs:** pgAdmin, phpMyAdmin, RedisInsight.
+Ports **8401 through 8410** accept both TCP and UDP traffic without protocol restrictions.
 
 ### Adding Custom Ports
 
@@ -182,7 +175,7 @@ When running **`vps-bootstrap.sh`**, you can also enter custom ports and ranges 
 
 ```bash
 # 1. Download and mark executable
-curl -fsSL -o vps-bootstrap.sh [https://raw.githubusercontent.com/](https://raw.githubusercontent.com/)<YOUR_USER>/vps-bootstrap/main/vps-bootstrap.sh
+curl -fsSL -o vps-bootstrap.sh https://raw.githubusercontent.com/s1gm4h4ck3r/vps-bootstrap/main/vps-bootstrap.sh
 chmod +x vps-bootstrap.sh
 
 # 2. Run with root privileges
@@ -192,7 +185,7 @@ sudo ./vps-bootstrap.sh
 ### Option B: Personal Zero-Config Preset
 
 ```bash
-curl -fsSL -o vps-setup.sh [https://raw.githubusercontent.com/](https://raw.githubusercontent.com/)<YOUR_USER>/vps-bootstrap/main/vps-setup.sh
+curl -fsSL -o vps-setup.sh https://raw.githubusercontent.com/s1gm4h4ck3r/vps-bootstrap/main/vps-setup.sh
 chmod +x vps-setup.sh
 sudo ./vps-setup.sh
 ```
