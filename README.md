@@ -108,6 +108,18 @@ To ensure a seamless, secure administrative workflow after running the setup, th
 
 ---
 
+## 📦 Pre-installed Tooling & Dependencies
+
+Both scripts automatically update system repositories and install an essential set of administrative, security, and network diagnostic packages (followed by `apt-get autoremove` and `apt-get clean`):
+
+| Category | Installed Packages | Purpose |
+| :--- | :--- | :--- |
+| **Security & Access** | `sudo`, `ufw`, `fail2ban`, `python3-systemd`, `gnupg`, `ca-certificates` | Privilege elevation, host firewall, journald-backed brute-force protection, and GPG key verification. |
+| **Network Diagnostics** | `net-tools`, `mtr-tiny`, `traceroute`, `curl`, `wget` | Interface inspection (`ifconfig`, `netstat`), packet loss/routing analysis, and HTTP/API transfers. |
+| **System & File Ops** | `htop`, `nano`, `rsync`, `zip`, `lsb-release`, `apt-transport-https` | Process monitoring, CLI text editing, incremental backups, archiving, and OS release detection. |
+
+---
+
 ## 🛡 Security Architecture & Hardening Steps
 
 ```text
