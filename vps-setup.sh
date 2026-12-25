@@ -15,6 +15,14 @@ log_info()  { echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG
 log_warn()  { echo -e "[WARN]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"; }
 log_error() { echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"; }
 
+set_password_retry() {
+    local user="$1"
+    echo "--- Set password for $user ---"
+    until passwd "$user"; do
+        log_warn "Password update failed for '$user'. Please try again."
+    done
+}
+
 check_environment() {
     if [[ "$EUID" -ne 0 ]]; then
         echo -e "[ERROR] This script requires root privileges. Execute with: sudo bash $SCRIPT_NAME" >&2
@@ -28,10 +36,11 @@ check_environment() {
         exit 1
     fi
 
+    # shellcheck source=/dev/null
     source /etc/os-release
     case "$ID" in
         ubuntu|debian)
-            log_info "Target platform validated: $PRETTY_NAME ($ID - $VERSION_CODENAME)"
+            log_info "Target platform validated: $PRETTY_NAME ($ID - ${VERSION_CODENAME:-unknown})"
             ;;
         *)
             log_error "Unsupported Linux distribution: '$ID'. Only Debian and Ubuntu are supported."
@@ -43,7 +52,7 @@ check_environment() {
 install_base_packages() {
     log_info "Refreshing APT package repositories and applying security upgrades..."
     apt-get update -y
-    apt-get upgrade -y
+    apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
     log_info "Installing core system utilities..."
     local base_packages=(
@@ -92,8 +101,7 @@ setup_users_and_groups() {
         else
             adduser --gecos "" --disabled-password "$user"
             log_info "Created standard user: '$user'"
-            echo "--- Set password for $user ---"
-            passwd "$user"
+            set_password_retry "$user"
         fi
     done
 
@@ -102,12 +110,10 @@ setup_users_and_groups() {
     else
         adduser --gecos "" --shell /usr/sbin/nologin --disabled-password sftp_user
         log_info "Created SFTP-only user 'sftp_user' with non-interactive shell."
-        echo "--- Set password for sftp_user ---"
-        passwd sftp_user
+        set_password_retry "sftp_user"
     fi
 
-    echo "--- Set password for root user ---"
-    passwd root
+    set_password_retry "root"
 
     usermod -aG vpn-users,ssh-users,sudo ssh_user
     usermod -aG vpn-users,ssh-users,sudo vpn_user
@@ -152,16 +158,12 @@ configure_ssh() {
     set_sshd_param() {
         local param="$1"
         local value="$2"
-        if grep -qE "^#?${param}" "$SSH_CONFIG"; then
-            sed -i -E "s/^#?${param}.*/${param} ${value}/" "$SSH_CONFIG"
+        if grep -qE "^#?${param}[[:space:]]" "$SSH_CONFIG"; then
+            sed -i -E "s/^#?${param}[[:space:]].*/${param} ${value}/" "$SSH_CONFIG"
         else
             echo "${param} ${value}" >> "$SSH_CONFIG"
         fi
     }
-
-    set_sshd_param "Port" "$SSH_PORT"
-    set_sshd_param "PermitRootLogin" "yes"
-    set_sshd_param "PasswordAuthentication" "yes"
 
     if [[ -d /etc/ssh/sshd_config.d ]]; then
         cat > "$SSH_DROPIN" <<EOF
@@ -169,6 +171,10 @@ Port ${SSH_PORT}
 PermitRootLogin yes
 PasswordAuthentication yes
 EOF
+    else
+        set_sshd_param "Port" "$SSH_PORT"
+        set_sshd_param "PermitRootLogin" "yes"
+        set_sshd_param "PasswordAuthentication" "yes"
     fi
 
     if ! grep -q "Match Group sftp-users" "$SSH_CONFIG"; then
@@ -204,7 +210,7 @@ EOL
         systemctl restart sshd.service
     fi
 
-    log_info "SSH service successfully hardened and restarted on port $SSH_PORT."
+    log_info "SSH service configured and restarted on port $SSH_PORT."
 }
 
 configure_firewall() {
@@ -218,14 +224,11 @@ configure_firewall() {
     ufw default deny incoming
     ufw default allow outgoing
 
-    ufw allow 80 comment 'HTTP'
-    ufw allow 443 comment 'HTTPS'
-    ufw allow 53 comment 'DNS'
-    ufw allow "$SSH_PORT" comment 'Custom SSH'
-
-    for port in {8401..8410}; do
-        ufw allow "$port" comment 'Custom service'
-    done
+    ufw allow 80/tcp comment 'HTTP'
+    ufw allow 443/tcp comment 'HTTPS'
+    ufw allow "${SSH_PORT}/tcp" comment 'Custom SSH'
+    ufw allow 8401:8410/tcp comment 'Custom services TCP'
+    ufw allow 8401:8410/udp comment 'Custom services UDP'
 
     ufw --force enable
     log_info "UFW active and rules committed."
@@ -255,6 +258,7 @@ install_docker() {
     read -r -p "Do you want to install Docker and Docker Compose? (y/n): " install_compose
     if [[ "$install_compose" =~ ^[Yy]$ ]]; then
         log_info "Preparing official Docker CE repository installation..."
+        # shellcheck source=/dev/null
         source /etc/os-release
         local os_id="${ID}"
         local distro_codename="${VERSION_CODENAME:-$(lsb_release -cs)}"
