@@ -135,3 +135,135 @@ Both scripts update system repositories (`--force-confold` for non-interactive u
 8. Network Perimeter    ▶  Resets & enforces UFW default-deny; exposes Web, SSH, and custom service pool.
 9. Intrusion Prevention ▶  Deploys Fail2Ban with native systemd-journald backend (1h ban / 5 retries).
 10. Container Engine    ▶  Optionally installs Docker CE, Compose Plugin, and json-file log rotation.
+
+```
+
+---
+
+## 🌐 Firewall & Network Matrix
+
+Default port layout (all ports are customizable during the `vps-bootstrap.sh` wizard):
+
+```text
+PORT          PROTOCOL     STATE        SERVICE / INTENT
+--------------------------------------------------------------------------------
+80            TCP          ALLOW        HTTP Ingress (ACME Challenges / Web)
+443           TCP          ALLOW        HTTPS Ingress (TLS Termination)
+8222          TCP          ALLOW        Hardened OpenSSH Daemon (Default)
+8401-8410     TCP / UDP    ALLOW        Open Custom Services Pool
+[ALL OTHER]   ANY          DENY         Default Incoming Drop Policy
+
+```
+
+> [!NOTE]
+> All default ports are kept **below 10000** (`8222` for SSH, `8401–8410` for custom services) to stay out of high ephemeral ranges that are frequently flagged or throttled by ISP DPI heuristics.
+
+Ports **8401 through 8410** are opened using UFW's native range syntax for both TCP and UDP traffic.
+
+### Adding Custom Ports
+
+If you need to expose additional ports after running the script, use `ufw` directly:
+
+```bash
+# Allow a single port (TCP and UDP)
+sudo ufw allow 8411 comment 'My custom service'
+
+# Allow a specific protocol only
+sudo ufw allow 51820/udp comment 'WireGuard'
+sudo ufw allow 9000/tcp comment 'Portainer'
+
+# Allow a custom port range
+sudo ufw allow 8411:8420/tcp comment 'Extra TCP pool'
+
+# Delete a rule by number
+sudo ufw status numbered
+sudo ufw delete <RULE_NUMBER>
+
+```
+
+When running **`vps-bootstrap.sh`**, you can also enter custom ports and ranges directly in the wizard prompt (e.g., `8401-8410 51820/udp 9000/tcp`).
+
+---
+
+## 🚀 Quick Start
+
+### Option A: Universal Interactive Wizard (Recommended)
+
+```bash
+# 1. Download and mark executable
+curl -fsSL -o vps-bootstrap.sh [https://raw.githubusercontent.com/s1gm4h4ck3r/vps-bootstrap/main/vps-bootstrap.sh](https://raw.githubusercontent.com/s1gm4h4ck3r/vps-bootstrap/main/vps-bootstrap.sh)
+chmod +x vps-bootstrap.sh
+
+# 2. Run with root privileges
+sudo ./vps-bootstrap.sh
+
+```
+
+### Option B: Personal Zero-Config Preset
+
+```bash
+curl -fsSL -o vps-setup.sh [https://raw.githubusercontent.com/s1gm4h4ck3r/vps-bootstrap/main/vps-setup.sh](https://raw.githubusercontent.com/s1gm4h4ck3r/vps-bootstrap/main/vps-setup.sh)
+chmod +x vps-setup.sh
+sudo ./vps-setup.sh
+
+```
+
+> [!TIP]
+> During execution, you will be prompted to set passwords for the provisioned accounts (and `root` in `vps-setup.sh`). Generate strong unique passwords in **Bitwarden** or **KeePassXC** beforehand to easily paste them during setup.
+
+---
+
+## 🔍 Post-Provisioning Audit
+
+### Connecting with MobaXterm (Windows)
+
+1. Click **Session** ➔ **SSH**.
+2. **Remote host:** `<HOST_IP>`
+3. **Specify username:** check the box and enter your admin username (default `ssh_user`, or `sftp_user` for file browsing).
+4. **Port:** change default `22` to your configured SSH port (default **`8222`**).
+5. Click **OK** and authenticate using your SSH key or credentials stored in your password manager.
+
+### Manual Verification via Terminal
+
+```bash
+# 1. Connect via SSH on the custom management port
+ssh -p 8222 ssh_user@<HOST_IP>
+
+# 2. Verify SFTP chroot boundary (interactive shell must terminate with code 1)
+sftp -P 8222 sftp_user@<HOST_IP>
+ssh -p 8222 sftp_user@<HOST_IP>
+
+# 3. Check firewall rules
+sudo ufw status verbose
+
+# 4. Check Fail2Ban active jail
+sudo fail2ban-client status sshd
+
+# 5. Verify TCP BBR congestion control (vps-bootstrap.sh)
+sysctl net.ipv4.tcp_congestion_control
+
+# 6. Review bootstrap audit records
+cat /var/log/vps_bootstrap.log
+
+```
+
+---
+
+## 📁 Repository Structure
+
+```text
+vps-bootstrap/
+├── .gitignore
+├── LICENSE               # MIT License
+├── README.md             # Architecture & operational documentation
+├── vps-setup.sh          # Personal zero-config preset (rapid node initialization)
+└── vps-bootstrap.sh      # Universal interactive wizard (customizable hardening + BBR)
+
+```
+
+---
+
+## 📄 License
+
+This project is licensed under the [MIT License](https://www.google.com/search?q=LICENSE) — free for use in personal, open-source, and commercial infrastructure.
+
