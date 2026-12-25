@@ -11,9 +11,9 @@ readonly SSH_PORT=8222
 
 export DEBIAN_FRONTEND=noninteractive
 
-log_info()  { echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"; }
-log_warn()  { echo -e "[WARN]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"; }
-log_error() { echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"; }
+log_info()  { echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" \vert{} tee -a "$LOG_FILE"; }
+log_warn()  { echo -e "[WARN]  $(date +'%Y-%m-%d %H:%M:%S') - $1" \vert{} tee -a "$LOG_FILE"; }
+log_error() { echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 \vert{} tee -a "$LOG_FILE"; }
 
 set_password_retry() {
     local user="$1"
@@ -40,7 +40,7 @@ check_environment() {
     source /etc/os-release
     case "$ID" in
         ubuntu|debian)
-            log_info "Target platform validated: $PRETTY_NAME ($ID - ${VERSION_CODENAME:-unknown})"
+            log_info "Target platform validated: $PRETTY_NAME ($ID -${VERSION_CODENAME:-unknown})"
             ;;
         *)
             log_error "Unsupported Linux distribution: '$ID'. Only Debian and Ubuntu are supported."
@@ -224,9 +224,9 @@ configure_firewall() {
     ufw default deny incoming
     ufw default allow outgoing
 
-    ufw allow 80/tcp comment 'HTTP'
-    ufw allow 443/tcp comment 'HTTPS'
-    ufw allow "${SSH_PORT}/tcp" comment 'Custom SSH'
+    ufw allow 80 comment 'HTTP'
+    ufw allow 443 comment 'HTTPS'
+    ufw allow "$SSH_PORT" comment 'Custom SSH'
     ufw allow 8401:8410/tcp comment 'Custom services TCP'
     ufw allow 8401:8410/udp comment 'Custom services UDP'
 
@@ -269,8 +269,7 @@ install_docker() {
 
         echo \
           "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-          https://download.docker.com/linux/${os_id} \
-          ${distro_codename} stable" | \
+          https://download.docker.com/linux/${os_id} \ ${distro_codename} stable" | \
           tee /etc/apt/sources.list.d/docker.list > /dev/null
 
         apt-get update -y
