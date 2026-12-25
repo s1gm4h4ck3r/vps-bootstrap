@@ -12,27 +12,29 @@ readonly SYSCTL_FILE="/etc/sysctl.d/99-vps-bootstrap.conf"
 export DEBIAN_FRONTEND=noninteractive
 
 ADMIN_USER="ssh_user"
-CREATE_VPN_USER="y"
+CREATE_VPN_USER="n"
 VPN_USER="vpn_user"
 CREATE_SFTP_USER="y"
 SFTP_USER="sftp_user"
 SSH_PORT="8222"
-ALLOW_ROOT_SSH="y"
+ALLOW_ROOT_SSH="n"
+DISABLE_PASSWORD_AUTH="n"
+PASSWORDLESS_SUDO="n"
 OPEN_WEB_PORTS="y"
 CUSTOM_PORTS="8401-8410"
 ENABLE_BBR="y"
 INSTALL_DOCKER="y"
 
-log_info() {
-    echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
-}
+log_info()  { echo -e "[INFO]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"; }
+log_warn()  { echo -e "[WARN]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"; }
+log_error() { echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"; }
 
-log_warn() {
-    echo -e "[WARN]  $(date +'%Y-%m-%d %H:%M:%S') - $1" | tee -a "$LOG_FILE"
-}
-
-log_error() {
-    echo -e "[ERROR] $(date +'%Y-%m-%d %H:%M:%S') - $1" >&2 | tee -a "$LOG_FILE"
+set_password_retry() {
+    local user="$1"
+    echo "--- Set password for $user ---"
+    until passwd "$user"; do
+        log_warn "Password update failed for '$user'. Please try again."
+    done
 }
 
 ask_yn() {
@@ -94,10 +96,19 @@ collect_configuration() {
     done
 
     ALLOW_ROOT_SSH="$(ask_yn "Allow direct root SSH login?" "$ALLOW_ROOT_SSH")"
-    OPEN_WEB_PORTS="$(ask_yn "Open standard Web/DNS ports (80, 443, 53)?" "$OPEN_WEB_PORTS")"
+
+    if [[ -s /root/.ssh/authorized_keys ]]; then
+        DISABLE_PASSWORD_AUTH="$(ask_yn "SSH keys detected. Disable SSH password authentication?" "y")"
+    else
+        log_warn "No /root/.ssh/authorized_keys found. Keeping SSH password authentication enabled to prevent lockout."
+        DISABLE_PASSWORD_AUTH="n"
+    fi
+
+    PASSWORDLESS_SUDO="$(ask_yn "Enable passwordless sudo (NOPASSWD) for %sudo?" "$PASSWORDLESS_SUDO")"
+    OPEN_WEB_PORTS="$(ask_yn "Open standard Web ports (80, 443)?" "$OPEN_WEB_PORTS")"
 
     local ports_input=""
-    read -r -p "Custom UFW ports/ranges (space-separated, or 'none') [${CUSTOM_PORTS}]: " ports_input || true
+    read -r -p "Custom UFW ports/ranges (space-separated, e.g. '8401-8410 9000', or 'none') [${CUSTOM_PORTS}]: " ports_input || true
     CUSTOM_PORTS="${ports_input:-$CUSTOM_PORTS}"
 
     ENABLE_BBR="$(ask_yn "Enable TCP BBR & kernel network buffer tuning?" "$ENABLE_BBR")"
@@ -110,7 +121,9 @@ collect_configuration() {
     echo "SFTP Chroot User   : $( [[ "$CREATE_SFTP_USER" == "y" ]] && echo "$SFTP_USER" || echo "Disabled" )"
     echo "SSH Port           : ${SSH_PORT}"
     echo "Root SSH Login     : $( [[ "$ALLOW_ROOT_SSH" == "y" ]] && echo "Enabled" || echo "Disabled" )"
-    echo "Web/DNS Ports      : $( [[ "$OPEN_WEB_PORTS" == "y" ]] && echo "80, 443, 53" || echo "Disabled" )"
+    echo "SSH Password Auth  : $( [[ "$DISABLE_PASSWORD_AUTH" == "y" ]] && echo "Disabled (Key-only)" || echo "Enabled" )"
+    echo "Passwordless Sudo  : $( [[ "$PASSWORDLESS_SUDO" == "y" ]] && echo "Enabled" || echo "Disabled" )"
+    echo "Web Ports          : $( [[ "$OPEN_WEB_PORTS" == "y" ]] && echo "80, 443" || echo "Disabled" )"
     echo "Custom Ports       : ${CUSTOM_PORTS}"
     echo "TCP BBR & Buffers  : $( [[ "$ENABLE_BBR" == "y" ]] && echo "Enabled" || echo "Disabled" )"
     echo "Docker CE          : $( [[ "$INSTALL_DOCKER" == "y" ]] && echo "Enabled" || echo "Disabled" )"
@@ -138,10 +151,11 @@ check_environment() {
         exit 1
     fi
 
+    # shellcheck source=/dev/null
     source /etc/os-release
     case "$ID" in
         ubuntu|debian)
-            log_info "Target platform validated: $PRETTY_NAME ($ID - $VERSION_CODENAME)"
+            log_info "Target platform validated: $PRETTY_NAME ($ID - ${VERSION_CODENAME:-unknown})"
             ;;
         *)
             log_error "Unsupported Linux distribution: '$ID'. Only Debian and Ubuntu are supported."
@@ -159,7 +173,7 @@ check_environment() {
 install_base_packages() {
     log_info "Refreshing APT package repositories and applying security upgrades..."
     apt-get update -y
-    apt-get upgrade -y
+    apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
     log_info "Installing core system utilities and security dependencies..."
     local base_packages=(
@@ -220,11 +234,10 @@ provision_shell_user() {
     else
         adduser --gecos "" --disabled-password "$user"
         log_info "Created standard user: '$user'"
-        echo "--- Set password for $user ---"
-        passwd "$user"
+        set_password_retry "$user"
     fi
 
-    if [[ -f /root/.ssh/authorized_keys ]]; then
+    if [[ -s /root/.ssh/authorized_keys ]]; then
         mkdir -p "/home/$user/.ssh"
         cp /root/.ssh/authorized_keys "/home/$user/.ssh/authorized_keys"
         chown -R "$user:$user" "/home/$user/.ssh"
@@ -247,11 +260,11 @@ setup_users_and_groups() {
 
     log_info "Provisioning system users..."
     provision_shell_user "$ADMIN_USER"
-    usermod -aG ssh-users,vpn-users,sudo "$ADMIN_USER"
+    usermod -aG ssh-users,sudo "$ADMIN_USER"
 
     if [[ "$CREATE_VPN_USER" == "y" ]]; then
         provision_shell_user "$VPN_USER"
-        usermod -aG ssh-users,vpn-users,sudo "$VPN_USER"
+        usermod -aG ssh-users,vpn-users "$VPN_USER"
     fi
 
     if [[ "$CREATE_SFTP_USER" == "y" ]]; then
@@ -260,14 +273,10 @@ setup_users_and_groups() {
         else
             adduser --gecos "" --shell /usr/sbin/nologin --disabled-password "$SFTP_USER"
             log_info "Created SFTP-only user '$SFTP_USER' with non-interactive shell."
-            echo "--- Set password for $SFTP_USER ---"
-            passwd "$SFTP_USER"
+            set_password_retry "$SFTP_USER"
         fi
         usermod -aG sftp-users "$SFTP_USER"
     fi
-
-    echo "--- Set password for root user ---"
-    passwd root
 
     log_info "User groups and administrative assignments updated."
 }
@@ -288,8 +297,12 @@ configure_sftp_chroot() {
 }
 
 configure_sudoers() {
-    log_info "Configuring passwordless sudo access for group '%sudo'..."
+    if [[ "$PASSWORDLESS_SUDO" != "y" ]]; then
+        log_info "Keeping default password-protected sudo configuration."
+        return 0
+    fi
 
+    log_info "Configuring passwordless sudo access for group '%sudo'..."
     mkdir -p /etc/sudoers.d
     cp /etc/sudoers "/etc/sudoers.bak.$(date +%F-%T)"
 
@@ -313,30 +326,31 @@ configure_ssh() {
     cp "$SSH_CONFIG" "$backup_file"
 
     local permit_root="no"
-    if [[ "$ALLOW_ROOT_SSH" == "y" ]]; then
-        permit_root="yes"
-    fi
+    [[ "$ALLOW_ROOT_SSH" == "y" ]] && permit_root="yes"
+
+    local pass_auth="yes"
+    [[ "$DISABLE_PASSWORD_AUTH" == "y" ]] && pass_auth="no"
 
     set_sshd_param() {
         local param="$1"
         local value="$2"
-        if grep -qE "^#?${param}" "$SSH_CONFIG"; then
-            sed -i -E "s/^#?${param}.*/${param} ${value}/" "$SSH_CONFIG"
+        if grep -qE "^#?${param}[[:space:]]" "$SSH_CONFIG"; then
+            sed -i -E "s/^#?${param}[[:space:]].*/${param} ${value}/" "$SSH_CONFIG"
         else
             echo "${param} ${value}" >> "$SSH_CONFIG"
         fi
     }
 
-    set_sshd_param "Port" "$SSH_PORT"
-    set_sshd_param "PermitRootLogin" "$permit_root"
-    set_sshd_param "PasswordAuthentication" "yes"
-
     if [[ -d /etc/ssh/sshd_config.d ]]; then
         cat > "$SSH_DROPIN" <<EOF
 Port ${SSH_PORT}
 PermitRootLogin ${permit_root}
-PasswordAuthentication yes
+PasswordAuthentication ${pass_auth}
 EOF
+    else
+        set_sshd_param "Port" "$SSH_PORT"
+        set_sshd_param "PermitRootLogin" "$permit_root"
+        set_sshd_param "PasswordAuthentication" "$pass_auth"
     fi
 
     if [[ "$CREATE_SFTP_USER" == "y" ]] && ! grep -q "Match Group sftp-users" "$SSH_CONFIG"; then
@@ -372,7 +386,7 @@ EOL
         systemctl restart sshd.service
     fi
 
-    log_info "SSH service successfully hardened and restarted on port $SSH_PORT."
+    log_info "SSH service hardened and restarted on port $SSH_PORT."
 }
 
 configure_firewall() {
@@ -386,22 +400,21 @@ configure_firewall() {
     ufw default deny incoming
     ufw default allow outgoing
 
-    ufw allow "$SSH_PORT" comment 'Custom SSH'
+    ufw allow "${SSH_PORT}/tcp" comment 'Custom SSH'
 
     if [[ "$OPEN_WEB_PORTS" == "y" ]]; then
-        ufw allow 80 comment 'HTTP'
-        ufw allow 443 comment 'HTTPS'
-        ufw allow 53 comment 'DNS'
+        ufw allow 80/tcp comment 'HTTP'
+        ufw allow 443/tcp comment 'HTTPS'
     fi
 
     if [[ "$CUSTOM_PORTS" != "none" && -n "$CUSTOM_PORTS" ]]; then
-        for entry in $CUSTOM_PORTS; do
+        local -a port_entries=()
+        read -r -a port_entries <<< "$CUSTOM_PORTS"
+        for entry in "${port_entries[@]}"; do
             if [[ "$entry" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-                local start_port="${BASH_REMATCH[1]}"
-                local end_port="${BASH_REMATCH[2]}"
-                for ((p=start_port; p<=end_port; p++)); do
-                    ufw allow "$p" comment 'Custom service'
-                done
+                local range="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+                ufw allow "${range}/tcp" comment 'Custom service range TCP'
+                ufw allow "${range}/udp" comment 'Custom service range UDP'
             else
                 ufw allow "$entry" comment 'Custom service'
             fi
@@ -440,6 +453,7 @@ install_docker() {
 
     log_info "Preparing official Docker CE repository installation..."
 
+    # shellcheck source=/dev/null
     source /etc/os-release
     local os_id="${ID}"
     local distro_codename="${VERSION_CODENAME:-$(lsb_release -cs)}"
