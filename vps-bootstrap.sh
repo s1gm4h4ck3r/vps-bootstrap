@@ -123,7 +123,7 @@ collect_configuration() {
     echo "Root SSH Login     : $( [[ "$ALLOW_ROOT_SSH" == "y" ]] && echo "Enabled" || echo "Disabled" )"
     echo "SSH Password Auth  : $( [[ "$DISABLE_PASSWORD_AUTH" == "y" ]] && echo "Disabled (Key-only)" || echo "Enabled" )"
     echo "Passwordless Sudo  : $( [[ "$PASSWORDLESS_SUDO" == "y" ]] && echo "Enabled" || echo "Disabled" )"
-    echo "Web Ports          : $( [[ "$OPEN_WEB_PORTS" == "y" ]] && echo "80, 443" || echo "Disabled" )"
+    echo "Web Ports          : $( [[ "$OPEN_WEB_PORTS" == "y" ]] && echo "80, 443 (TCP/UDP)" || echo "Disabled" )"
     echo "Custom Ports       : ${CUSTOM_PORTS}"
     echo "TCP BBR & Buffers  : $( [[ "$ENABLE_BBR" == "y" ]] && echo "Enabled" || echo "Disabled" )"
     echo "Docker CE          : $( [[ "$INSTALL_DOCKER" == "y" ]] && echo "Enabled" || echo "Disabled" )"
@@ -400,11 +400,11 @@ configure_firewall() {
     ufw default deny incoming
     ufw default allow outgoing
 
-    ufw allow "${SSH_PORT}/tcp" comment 'Custom SSH'
+    ufw allow "$SSH_PORT" comment 'Custom SSH'
 
     if [[ "$OPEN_WEB_PORTS" == "y" ]]; then
-        ufw allow 80/tcp comment 'HTTP'
-        ufw allow 443/tcp comment 'HTTPS'
+        ufw allow 80 comment 'HTTP'
+        ufw allow 443 comment 'HTTPS'
     fi
 
     if [[ "$CUSTOM_PORTS" != "none" && -n "$CUSTOM_PORTS" ]]; then
